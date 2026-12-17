@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0a0b">
+<title>Look</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<div id="app">
+  <header id="bar">
+    <div class="brand">LOOK</div>
+    <div class="clipinfo">
+      <span id="clipName">no clip</span>
+      <span id="perf"></span>
+    </div>
+    <button id="openBtn" class="btn small">Open</button>
+  </header>
+
+  <main id="stage">
+    <canvas id="view"></canvas>
+
+    <div id="empty">
+      <div class="empty-inner">
+        <h1>Film looks<br>for your footage</h1>
+        <p>Pick a clip from your phone. Choose a stock. Watch the image change while it plays.</p>
+        <button id="pickBtn" class="btn primary wide">Open a clip</button>
+        <button id="sampleBtn" class="btn ghost wide">Try a sample</button>
+      </div>
+    </div>
+
+    <div id="hud" hidden>
+      <button id="playBtn" aria-label="Play or pause"><span id="playIcon">❚❚</span></button>
+      <input id="scrub" type="range" min="0" max="1000" value="0" step="1" aria-label="Position">
+      <span id="time">0:00</span>
+    </div>
+
+    <button id="compareBtn" hidden>Hold to compare</button>
+    <div id="error" hidden></div>
+  </main>
+
+  <section id="panel" hidden>
+    <div id="looks" class="chips"></div>
+    <div id="note" class="note"></div>
+    <div id="sliders" class="grid"></div>
+    <div class="foot">
+      <button id="resetBtn" class="btn ghost">Reset</button>
+      <label class="qual"><span>Preview</span>
+        <select id="quality">
+          <option value="540">540p</option>
+          <option value="720" selected>720p</option>
+          <option value="1080">1080p</option>
+          <option value="0">Full</option>
+        </select>
+      </label>
+      <button id="exportBtn" class="btn primary" disabled title="Next step">Export</button>
+    </div>
+  </section>
+</div>
+
+<input id="file" type="file" accept="video/*" hidden>
+
+<script type="importmap">
+{
+  "imports": {
+    "three/webgpu": "./vendor/three.webgpu.js",
+    "three/tsl": "./vendor/three.tsl.js",
+    "three/addons/": "./vendor/addons/"
+  }
+}
+</script>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
