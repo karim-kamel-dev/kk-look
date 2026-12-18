@@ -177,6 +177,7 @@ function loadURL(url, name) {
       showLoaded(name);
       video.play().then(() => {
         updatePlayIcon();
+        [400, 1600, 3600].forEach((ms) => setTimeout(() => calibrateOrientation().catch(() => {}), ms));
         resolve();
       }).catch(() => {
         // autoplay can be refused; the frame is still shown
@@ -207,6 +208,96 @@ function loadFile(file) {
 
 let exporting = false;
 let cancelExport = false;
+let exportFlip = false;
+
+// ---------------------------------------------------------------- orientation
+//
+// Video textures do not arrive the same way on every renderer backend, and a
+// canvas copy does not always come back the way the screen shows it. So the
+// app measures both instead of assuming: it compares the frame the renderer
+// produced against the frame the video element itself gives, which is the one
+// thing we know is right.
+
+function patchDiff(a, b) {
+  let sum = 0;
+  for (let i = 0; i < a.length; i += 4) {
+    sum += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+  }
+  return sum;
+}
+
+function flipRows(data, w, h) {
+  const out = new Uint8ClampedArray(data.length);
+  for (let y = 0; y < h; y++) {
+    const src = (h - 1 - y) * w * 4;
+    out.set(data.subarray(src, src + w * 4), y * w * 4);
+  }
+  return out;
+}
+
+function grab(source, w, h) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(source, 0, 0, w, h);
+  return ctx.getImageData(0, 0, w, h).data;
+}
+
+function hasSignal(data) {
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] > 8 || data[i + 1] > 8 || data[i + 2] > 8) return true;
+  }
+  return false;
+}
+
+let calibrated = false;
+
+async function calibrateOrientation() {
+  if (calibrated || !video.videoWidth || !state.ready) return;
+  const S = 16;
+  const wasPlaying = !video.paused;
+  video.pause();
+  await seekTo(video.currentTime);
+  await new Promise((r) => setTimeout(r, 120));
+
+  const truth = grab(video, S, S);
+  if (!hasSignal(truth)) {
+    if (wasPlaying) video.play().catch(() => {});
+    return;
+  }
+
+  const prevCompare = uniforms.compare.value;
+  uniforms.compare.value = 1;
+  pipeline.render();
+  uniforms.compare.value = prevCompare;
+
+  const flippedTruth = flipRows(truth, S, S);
+  let seen = null;
+  try {
+    const url = canvas.toDataURL();
+    const img = await new Promise((res, rej) => {
+      const i = new Image();
+      i.onload = () => res(i);
+      i.onerror = rej;
+      i.src = url;
+    });
+    const shot = grab(img, S, S);
+    if (hasSignal(shot)) seen = shot;
+  } catch (err) {
+    seen = null;
+  }
+
+  const reference = seen || grab(canvas, S, S);
+  uniforms.flipY.value = patchDiff(reference, flippedTruth) < patchDiff(reference, truth) ? 1 : 0;
+
+  pipeline.render();
+  const copied = grab(canvas, S, S);
+  exportFlip = patchDiff(copied, flippedTruth) < patchDiff(copied, truth);
+  calibrated = true;
+
+  if (wasPlaying) video.play().catch(() => {});
+}
 
 function seekTo(t) {
   return new Promise((resolve) => {
@@ -249,15 +340,27 @@ async function runExport() {
   renderer.setSize(video.videoWidth, video.videoHeight, false);
   renderer.setAnimationLoop(null);
 
+  const exportCanvas = document.createElement('canvas');
+  exportCanvas.width = video.videoWidth;
+  exportCanvas.height = video.videoHeight;
+  const exportCtx = exportCanvas.getContext('2d');
+
   const renderFrame = async (t, i) => {
     await seekTo(t);
     uniforms.frame.value = i;
     pipeline.render();
+    exportCtx.save();
+    if (exportFlip) {
+      exportCtx.translate(0, exportCanvas.height);
+      exportCtx.scale(1, -1);
+    }
+    exportCtx.drawImage(canvas, 0, 0, exportCanvas.width, exportCanvas.height);
+    exportCtx.restore();
   };
 
   try {
     const result = await exportClip({
-      canvas,
+      canvas: exportCanvas,
       renderFrame,
       video,
       file: state.file,

@@ -90,11 +90,15 @@ export function buildGrade(videoTexture) {
     resolution: uniform(new THREE.Vector2(1280, 720)),
     uvScale: uniform(new THREE.Vector2(1, 1)),
     uvOffset: uniform(new THREE.Vector2(0, 0)),
+    flipY: uniform(0),
     compare: uniform(0),
   };
 
   // three decodes the sRGB video texture to linear light for us
-  const srcUV = uv().mul(u.uvScale).add(u.uvOffset);
+  // orientation is calibrated once at runtime (see calibrateOrientation), because
+  // video textures do not arrive the same way on every renderer backend
+  const baseUV = uv().mul(u.uvScale).add(u.uvOffset);
+  const srcUV = vec2(baseUV.x, mix(baseUV.y, float(1).sub(baseUV.y), u.flipY));
   const lin = clamp(texture(videoTexture, srcUV).rgb, 0, 1);
 
   // exposure, white balance, temperature
@@ -108,7 +112,18 @@ export function buildGrade(videoTexture) {
 
   // the light that scatters: everything above the film's shoulder
   const bright = max(exposed.sub(vec3(0.72)), vec3(0));
-  const halo = gaussianBlur(convertToTexture(bright), null, 11, { resolutionScale: 0.5 }).rgb;
+
+  // the halo has to be the same size relative to the picture at any render
+  // resolution, otherwise the preview is a soft glow and the export is a tight
+  // rim tracing every highlight
+  const rel = u.resolution.y.div(405.0);
+  const halo = gaussianBlur(convertToTexture(bright), vec2(rel), 11, { resolutionScale: 0.5 }).rgb;
+
+  // and it must not pile up against the frame border, which reads as a hard
+  // bright line along the edge of the picture
+  const edgeDist = min(min(uv().x, float(1).sub(uv().x)), min(uv().y, float(1).sub(uv().y)));
+  const edgeMask = smoothstep(0.0, 0.035, edgeDist);
+  const haloMasked = halo.mul(edgeMask);
 
   // film curve, then into display space for grading
   const mapped = clamp(filmCurve(exposed, u.white), 0, 1);
@@ -131,12 +146,12 @@ export function buildGrade(videoTexture) {
   g = g.add(u.shadowTint.mul(shadowW)).add(u.highlightTint.mul(highlightW));
 
   // halation and bloom, added in display space
-  g = g.add(halo.mul(u.halationTint).mul(u.halation).mul(0.85));
-  g = g.add(halo.mul(u.bloom).mul(0.9));
+  g = g.add(haloMasked.mul(u.halationTint).mul(u.halation).mul(0.85));
+  g = g.add(haloMasked.mul(u.bloom).mul(0.9));
 
   // grain: monochrome by default, with a little chroma noise, strongest in the
   // midtones and nearly gone in the blacks and the highlights
-  const gp = uv().mul(u.resolution).div(u.grainSize);
+  const gp = uv().mul(u.resolution).div(u.grainSize.mul(rel));
   const f1 = vec2(u.frame.mul(37.0), u.frame.mul(17.0));
   const f2 = vec2(u.frame.mul(53.0).add(11.0), u.frame.mul(29.0).add(7.0));
   const nA = hash21(gp.add(f1));
