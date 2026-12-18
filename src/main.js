@@ -104,7 +104,7 @@ function startLoop() {
     if (acc >= 500) {
       const fps = Math.round((frames * 1000) / acc);
       const r = uniforms.resolution.value;
-      $('perf').textContent = `${Math.round(r.x)}×${Math.round(r.y)} · ${fps} fps · ${state.backend}`;
+      updateBadge(fps);
       frames = 0;
       acc = 0;
     }
@@ -177,7 +177,7 @@ function loadURL(url, name) {
       showLoaded(name);
       video.play().then(() => {
         updatePlayIcon();
-        [400, 1600, 3600].forEach((ms) => setTimeout(() => calibrateOrientation().catch(() => {}), ms));
+        calibrateSoon();
         resolve();
       }).catch(() => {
         // autoplay can be refused; the frame is still shown
@@ -235,13 +235,18 @@ function flipRows(data, w, h) {
   return out;
 }
 
-function grab(source, w, h) {
+const CAL_W = 48;
+const CAL_H = 27;
+
+// One small copy of a frame, always mapped the same way, so two frames of
+// different sizes can be compared pixel for pixel.
+function grabFrame(source) {
   const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
+  c.width = CAL_W;
+  c.height = CAL_H;
   const ctx = c.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(source, 0, 0, w, h);
-  return ctx.getImageData(0, 0, w, h).data;
+  ctx.drawImage(source, 0, 0, CAL_W, CAL_H);
+  return ctx.getImageData(0, 0, CAL_W, CAL_H).data;
 }
 
 function hasSignal(data) {
@@ -251,17 +256,29 @@ function hasSignal(data) {
   return false;
 }
 
+// A frame whose top and bottom look alike (open water, a wall, a sky) cannot
+// tell us which way up it is, so we refuse to decide and try a later frame.
+function decide(ref, truth, flippedTruth) {
+  const normal = patchDiff(ref, truth);
+  const flipped = patchDiff(ref, flippedTruth);
+  const hi = Math.max(normal, flipped);
+  const lo = Math.max(1, Math.min(normal, flipped));
+  if (hi / lo < 1.25) return null;
+  return flipped < normal;
+}
+
 let calibrated = false;
+let calAttempts = 0;
 
 async function calibrateOrientation() {
   if (calibrated || !video.videoWidth || !state.ready) return;
-  const S = 16;
+  if (calAttempts++ > 12) return;
+
   const wasPlaying = !video.paused;
   video.pause();
-  await seekTo(video.currentTime);
-  await new Promise((r) => setTimeout(r, 120));
+  await new Promise((r) => setTimeout(r, 80));
 
-  const truth = grab(video, S, S);
+  const truth = grabFrame(video);
   if (!hasSignal(truth)) {
     if (wasPlaying) video.play().catch(() => {});
     return;
@@ -272,7 +289,8 @@ async function calibrateOrientation() {
   pipeline.render();
   uniforms.compare.value = prevCompare;
 
-  const flippedTruth = flipRows(truth, S, S);
+  const flippedTruth = flipRows(truth, CAL_W, CAL_H);
+
   let seen = null;
   try {
     const url = canvas.toDataURL();
@@ -282,21 +300,29 @@ async function calibrateOrientation() {
       i.onerror = rej;
       i.src = url;
     });
-    const shot = grab(img, S, S);
+    const shot = grabFrame(img);
     if (hasSignal(shot)) seen = shot;
   } catch (err) {
     seen = null;
   }
 
-  const reference = seen || grab(canvas, S, S);
-  uniforms.flipY.value = patchDiff(reference, flippedTruth) < patchDiff(reference, truth) ? 1 : 0;
+  const sampleFlip = decide(seen || grabFrame(canvas), truth, flippedTruth);
+  if (sampleFlip === null) {
+    if (wasPlaying) video.play().catch(() => {});
+    return;
+  }
+  uniforms.flipY.value = sampleFlip ? 1 : 0;
 
+  // now that the screen is upright, measure what the encoder is handed
   pipeline.render();
-  const copied = grab(canvas, S, S);
-  exportFlip = patchDiff(copied, flippedTruth) < patchDiff(copied, truth);
-  calibrated = true;
+  const copyFlip = decide(grabFrame(canvas), truth, flippedTruth);
+  if (copyFlip !== null) {
+    exportFlip = copyFlip;
+    calibrated = true;
+  }
 
   if (wasPlaying) video.play().catch(() => {});
+  updateBadge();
 }
 
 function seekTo(t) {
@@ -412,6 +438,17 @@ async function runExport() {
   }
 }
 
+function calibrateSoon() {
+  let n = 0;
+  const tick = () => {
+    if (calibrated || n++ > 10) return;
+    calibrateOrientation().catch(() => {}).then(() => {
+      if (!calibrated) setTimeout(tick, 1200);
+    });
+  };
+  setTimeout(tick, 350);
+}
+
 function updatePlayIcon() {
   $('playIcon').textContent = video.paused ? '▶' : '❚❚';
 }
@@ -421,6 +458,16 @@ video.addEventListener('timeupdate', () => {
   $('scrub').value = String(Math.round((video.currentTime / video.duration) * 1000));
   $('time').textContent = fmt(video.currentTime);
 });
+
+function updateBadge(fps) {
+  if (!uniforms) return;
+  const r = uniforms.resolution.value;
+  const rate = fps ? ` · ${fps} fps` : '';
+  const flip = calibrated
+    ? ` · flip ${uniforms.flipY.value ? 'on' : 'off'} · file ${exportFlip ? 'on' : 'off'}`
+    : ' · flip …';
+  $('perf').textContent = `${Math.round(r.x)}×${Math.round(r.y)}${rate} · ${state.backend}${flip}`;
+}
 
 // ---------------------------------------------------------------- looks
 
