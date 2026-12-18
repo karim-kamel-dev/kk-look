@@ -20,8 +20,15 @@ export async function exportClip({ canvas, renderFrame, video, file, fps = 30, o
   const duration = video.duration;
   const total = Math.max(1, Math.round(duration * fps));
 
+  // A stock quality preset gave about 2.7 Mbit/s at 720p, which turns grain
+  // into mush and rings around every edge - it looks like an old broadcast.
+  // Film grain needs bits: roughly a fifth of a bit per pixel per frame.
+  const bitrate = Math.round(
+    Math.min(40e6, Math.max(3e6, width * height * fps * 0.2)),
+  );
+
   const output = new Output({ format: new Mp4OutputFormat(), target: new BufferTarget() });
-  const videoSource = new CanvasSource(canvas, { codec: 'avc', bitrate: QUALITY_HIGH });
+  const videoSource = new CanvasSource(canvas, { codec: 'avc', bitrate });
   output.addVideoTrack(videoSource, { frameRate: fps });
 
   // audio: copy the original packets, no re-encode

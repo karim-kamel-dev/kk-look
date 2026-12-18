@@ -111,7 +111,9 @@ export function buildGrade(videoTexture) {
   const exposed = lin.mul(evGain).mul(u.wb).mul(tempGain);
 
   // the light that scatters: everything above the film's shoulder
-  const bright = max(exposed.sub(vec3(0.72)), vec3(0));
+  // only real highlights scatter; a lower threshold makes every mid-tone edge
+  // glow, which reads as a soft duplicate outline laid over the picture
+  const bright = max(exposed.sub(vec3(0.88)), vec3(0));
 
   // the halo has to be the same size relative to the picture at any render
   // resolution, otherwise the preview is a soft glow and the export is a tight
@@ -146,8 +148,8 @@ export function buildGrade(videoTexture) {
   g = g.add(u.shadowTint.mul(shadowW)).add(u.highlightTint.mul(highlightW));
 
   // halation and bloom, added in display space
-  g = g.add(haloMasked.mul(u.halationTint).mul(u.halation).mul(0.85));
-  g = g.add(haloMasked.mul(u.bloom).mul(0.9));
+  g = g.add(haloMasked.mul(u.halationTint).mul(u.halation).mul(0.7));
+  g = g.add(haloMasked.mul(u.bloom).mul(0.8));
 
   // grain: monochrome by default, with a little chroma noise, strongest in the
   // midtones and nearly gone in the blacks and the highlights

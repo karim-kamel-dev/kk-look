@@ -27,6 +27,16 @@ const state = {
   ready: false,
 };
 
+// The phone's screen is 3 device pixels per CSS pixel. Drawing the picture at
+// one buffer pixel per CSS pixel and letting the display stretch it is what
+// makes it look like an old television, so the buffer follows the device ratio
+// (up to 2x) and steps down only if the frame rate cannot carry it.
+const quality = {
+  dpr: Math.min(window.devicePixelRatio || 1, 2),
+  maxBufferWidth: 1200,
+  lowSamples: 0,
+};
+
 // ---------------------------------------------------------------- renderer
 
 let renderer, pipeline, uniforms;
@@ -41,7 +51,6 @@ async function boot() {
   try {
     const forceWebGL = new URLSearchParams(location.search).get('backend') === 'webgl';
     renderer = new THREE.WebGPURenderer({ canvas, antialias: false, alpha: false, powerPreference: 'high-performance', forceWebGL });
-    renderer.setPixelRatio(1);
     renderer.toneMapping = THREE.NoToneMapping;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     await renderer.init();
@@ -103,10 +112,24 @@ function startLoop() {
     acc += dt;
     if (acc >= 500) {
       const fps = Math.round((frames * 1000) / acc);
-      const r = uniforms.resolution.value;
       updateBadge(fps);
       frames = 0;
       acc = 0;
+
+      // if the picture is sharp but the phone cannot keep up, give up sharpness
+      // before smoothness, one step at a time, and say so in the badge
+      if (!exporting && !quality.pinned) {
+        if (fps < 18 && quality.dpr > 1) {
+          quality.lowSamples += 1;
+          if (quality.lowSamples >= 4) {
+            quality.dpr = Math.max(1, quality.dpr - 0.5);
+            quality.lowSamples = 0;
+            resize();
+          }
+        } else {
+          quality.lowSamples = 0;
+        }
+      }
     }
   });
 }
@@ -128,14 +151,13 @@ function resize() {
   const availH = stage.clientHeight || window.innerHeight;
   const cap = state.previewWidth > 0 ? state.previewWidth : availW;
 
+  let w, h;
   if (state.fill) {
     stage.classList.remove('fit');
     stage.style.height = '';
     const scale = Math.min(1, cap / availW);
-    const w = Math.max(2, Math.round(availW * scale));
-    const h = Math.max(2, Math.round(availH * scale));
-    renderer.setSize(w, h, false);
-    uniforms.resolution.value.set(w, h);
+    w = Math.max(2, Math.round(availW * scale));
+    h = Math.max(2, Math.round(availH * scale));
 
     // cover: fill the stage and crop the overflow, keeping the centre
     const canvasAspect = availW / availH;
@@ -149,13 +171,22 @@ function resize() {
   } else {
     stage.classList.add('fit');
     stage.style.height = Math.round((availW * vh) / vw) + 'px';
-    const w = Math.max(2, Math.min(availW, cap));
-    const h = Math.max(2, Math.round((w * vh) / vw));
-    renderer.setSize(w, h, false);
-    uniforms.resolution.value.set(w, h);
+    w = Math.max(2, Math.min(availW, cap));
+    h = Math.max(2, Math.round((w * vh) / vw));
     uniforms.uvScale.value.set(1, 1);
     uniforms.uvOffset.value.set(0, 0);
   }
+
+  // device pixels, with a ceiling so a very wide screen cannot ask the GPU for
+  // more than it can carry
+  let dpr = quality.dpr;
+  if (w * dpr > quality.maxBufferWidth) dpr = Math.max(1, quality.maxBufferWidth / w);
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(w, h, false);
+
+  const buf = new THREE.Vector2();
+  renderer.getDrawingBufferSize(buf);
+  uniforms.resolution.value.set(Math.round(buf.x), Math.round(buf.y));
 }
 
 function showLoaded(name) {
@@ -363,6 +394,7 @@ async function runExport() {
   uniforms.uvScale.value.set(1, 1);
   uniforms.uvOffset.value.set(0, 0);
   uniforms.resolution.value.set(video.videoWidth, video.videoHeight);
+  renderer.setPixelRatio(1);
   renderer.setSize(video.videoWidth, video.videoHeight, false);
   renderer.setAnimationLoop(null);
 
@@ -466,7 +498,8 @@ function updateBadge(fps) {
   const flip = calibrated
     ? ` · flip ${uniforms.flipY.value ? 'on' : 'off'} · file ${exportFlip ? 'on' : 'off'}`
     : ' · flip …';
-  $('perf').textContent = `${Math.round(r.x)}×${Math.round(r.y)}${rate} · ${state.backend}${flip}`;
+  const scale = quality.dpr < 1.999 ? ` · ${quality.dpr.toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}×` : ' · 2×';
+  $('perf').textContent = `${Math.round(r.x)}×${Math.round(r.y)}${scale}${rate} · ${state.backend}${flip}`;
 }
 
 // ---------------------------------------------------------------- looks
@@ -589,6 +622,21 @@ function buildUI() {
     state.previewWidth = parseInt(e.target.value, 10);
     if (video.videoWidth) resize();
   });
+
+  // detail is the render scale: the phone's own screen ratio by default, or a
+  // fixed one when he would rather trade smoothness for sharpness
+  $('detail').addEventListener('change', (e) => {
+    const v = e.target.value;
+    if (v === 'auto') {
+      quality.pinned = false;
+      quality.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    } else {
+      quality.pinned = true;
+      quality.dpr = parseFloat(v);
+    }
+    quality.lowSamples = 0;
+    if (video.videoWidth) resize();
+  });
 }
 
 function updateValueLabel(c) {
@@ -615,6 +663,8 @@ function syncChips() {
 
 function handleParams() {
   const p = new URLSearchParams(location.search);
+  const pin = parseFloat(p.get('dpr') || '');
+  if (pin > 0) { quality.pinned = true; quality.dpr = Math.min(pin, 3); }
   const look = p.get('look');
   if (look && LOOKS.some((l) => l.id === look)) applyLook(look);
   const clip = p.get('clip');
