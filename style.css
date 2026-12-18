@@ -423,3 +423,62 @@ body { height: 100dvh; overflow: hidden; }
 
 #expLink { display: inline-block; margin-bottom: 10px; text-decoration: none; }
 #expCancel { margin-top: 6px; }
+
+/* saved looks */
+.chips.saved { margin-top: 2px; }
+.chips.saved .chip .kill {
+  margin-left: 6px;
+  opacity: 0.5;
+  font-size: 13px;
+}
+
+/* curves */
+#curves {
+  margin-top: 14px;
+  border-top: 1px solid var(--line, rgba(255,255,255,0.08));
+  padding-top: 12px;
+}
+.curvehead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.curvehead .label {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+.ctabs { display: flex; gap: 4px; margin-left: auto; }
+.ctabs button {
+  background: rgba(255,255,255,0.05);
+  border: 1px solid transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 11px;
+  padding: 4px 9px;
+  border-radius: 999px;
+}
+.ctabs button.on {
+  color: #111;
+  background: var(--gold, #e8c48a);
+}
+.btn.tiny { padding: 4px 9px; font-size: 11px; }
+#curveCanvas {
+  width: 100%;
+  height: 150px;
+  display: block;
+  border-radius: 10px;
+  background: rgba(255,255,255,0.03);
+  touch-action: none;
+}
+#exportBtn { flex: 1 1 130px; }
+.foot { flex-wrap: wrap; row-gap: 10px; }
+.foot .qual { margin-left: 0; }
+.outinfo {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}

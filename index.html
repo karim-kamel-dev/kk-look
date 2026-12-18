@@ -44,9 +44,25 @@
   <section id="panel" hidden>
     <div id="looks" class="chips"></div>
     <div id="note" class="note"></div>
+    <div id="saved" class="chips saved" hidden></div>
     <div id="sliders" class="grid"></div>
+
+    <section id="curves">
+      <div class="curvehead">
+        <span class="label">Curves</span>
+        <div id="curveTabs" class="ctabs">
+          <button data-channel="rgb" class="on">RGB</button>
+          <button data-channel="r">R</button>
+          <button data-channel="g">G</button>
+          <button data-channel="b">B</button>
+        </div>
+        <button id="curveReset" class="btn ghost tiny">Flat</button>
+      </div>
+      <canvas id="curveCanvas" aria-label="Curve editor"></canvas>
+    </section>
     <div class="foot">
       <button id="resetBtn" class="btn ghost">Reset</button>
+      <button id="saveBtn" class="btn ghost">Save look</button>
       <label class="qual"><span>Preview</span>
         <select id="quality">
           <option value="540">540p</option>
@@ -65,6 +81,7 @@
       </label>
       <button id="exportBtn" class="btn primary" disabled title="Coming next">Export</button>
     </div>
+    <div id="outInfo" class="outinfo"></div>
   </section>
 </div>
 

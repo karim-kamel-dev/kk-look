@@ -59,7 +59,7 @@ const hash21 = Fn(([p]) => {
   return fract(q.x.add(q.y).mul(q.z));
 });
 
-export function buildGrade(videoTexture) {
+export function buildGrade(videoTexture, curveTexture) {
   const u = {
     // light
     exposure: uniform(0),
@@ -92,6 +92,8 @@ export function buildGrade(videoTexture) {
     uvOffset: uniform(new THREE.Vector2(0, 0)),
     flipY: uniform(0),
     compare: uniform(0),
+    // grading curves, sampled from a baked lookup texture
+    curveOn: uniform(0),
   };
 
   // three decodes the sRGB video texture to linear light for us
@@ -146,6 +148,20 @@ export function buildGrade(videoTexture) {
   const shadowW = float(1).sub(smoothstep(0.0, 0.55, luma));
   const highlightW = smoothstep(0.45, 1.0, luma);
   g = g.add(u.shadowTint.mul(shadowW)).add(u.highlightTint.mul(highlightW));
+
+  // Grading curves, after the stock's own grade so they shape the picture the
+  // stock produced, and before halation, grain and vignette so those still sit
+  // on top like film rather than being curved themselves. Per-channel first,
+  // then the composite curve on the result, which is the order a grading app
+  // uses. A flat curve is skipped entirely, so existing stocks are untouched.
+  const curveAt = (v, ch) => texture(curveTexture, vec2(clamp(v, 0, 1), 0.5))[ch];
+  const perChannel = vec3(curveAt(g.x, 'x'), curveAt(g.y, 'y'), curveAt(g.z, 'z'));
+  const curved = vec3(
+    curveAt(perChannel.x, 'w'),
+    curveAt(perChannel.y, 'w'),
+    curveAt(perChannel.z, 'w'),
+  );
+  g = mix(g, curved, u.curveOn);
 
   // halation and bloom, added in display space
   g = g.add(haloMasked.mul(u.halationTint).mul(u.halation).mul(0.7));

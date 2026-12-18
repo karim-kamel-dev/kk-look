@@ -2,6 +2,8 @@ import * as THREE from 'three/webgpu';
 import { buildGrade } from './grade.js';
 import { LOOKS, DEFAULT_LOOK, CONTROLS } from './looks.js';
 import { exportClip } from './export.js';
+import { emptyCurves, curvesFlat, makeCurveTexture, bakeCurves, mountCurveEditor } from './curves.js';
+import { loadPresets, savePreset, deletePreset } from './presets.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -23,6 +25,8 @@ const state = {
   file: null,
   name: '',
   fill: false,
+  curves: emptyCurves(),
+  preset: '',
   backend: '',
   ready: false,
 };
@@ -40,6 +44,8 @@ const quality = {
 // ---------------------------------------------------------------- renderer
 
 let renderer, pipeline, uniforms;
+let curveTexture = null;
+let curveEditor = null;
 
 function fail(message) {
   const el = $('error');
@@ -69,13 +75,18 @@ async function boot() {
   videoTexture.wrapS = THREE.ClampToEdgeWrapping;
   videoTexture.wrapT = THREE.ClampToEdgeWrapping;
 
-  const grade = buildGrade(videoTexture);
+  curveTexture = makeCurveTexture();
+  bakeCurves(curveTexture, state.curves);
+
+  const grade = buildGrade(videoTexture, curveTexture);
   uniforms = grade.uniforms;
+  uniforms.curveOn.value = curvesFlat(state.curves) ? 0 : 1;
 
   pipeline = new THREE.RenderPipeline(renderer);
   pipeline.outputNode = grade.node;
 
   buildUI();
+  mountCurves();
   applyLook(state.lookId);
   state.ready = true;
   startLoop();
@@ -187,6 +198,40 @@ function resize() {
   const buf = new THREE.Vector2();
   renderer.getDrawingBufferSize(buf);
   uniforms.resolution.value.set(Math.round(buf.x), Math.round(buf.y));
+  updateOutInfo();
+}
+
+// the picture the shader is sampling, as pixels: a Fill crop is narrower than
+// the clip, and the file should be too
+function exportFrame() {
+  const vw = video.videoWidth || 1280;
+  const vh = video.videoHeight || 720;
+  const sx = uniforms ? uniforms.uvScale.value.x : 1;
+  const sy = uniforms ? uniforms.uvScale.value.y : 1;
+  const even = (n) => Math.max(2, Math.round(n / 2) * 2);
+  return {
+    w: even(vw * sx),
+    h: even(vh * sy),
+    scale: { x: sx, y: sy },
+    offset: {
+      x: uniforms ? uniforms.uvOffset.value.x : 0,
+      y: uniforms ? uniforms.uvOffset.value.y : 0,
+    },
+  };
+}
+
+function updateOutInfo() {
+  const el = $('outInfo');
+  if (!el) return;
+  if (!video.videoWidth || !uniforms) {
+    el.textContent = '';
+    return;
+  }
+  const f = exportFrame();
+  const cropped = f.w !== video.videoWidth || f.h !== video.videoHeight;
+  el.textContent = cropped
+    ? `Export writes ${f.w}×${f.h}, the same framing as the screen`
+    : `Export writes ${f.w}×${f.h}, the full frame`;
 }
 
 function showLoaded(name) {
@@ -435,16 +480,19 @@ async function runExport() {
   const wasPlaying = !video.paused;
 
   video.pause();
-  uniforms.uvScale.value.set(1, 1);
-  uniforms.uvOffset.value.set(0, 0);
-  uniforms.resolution.value.set(video.videoWidth, video.videoHeight);
+  // whatever framing is on screen is what gets written: the crop the shader is
+  // already sampling, at the pixel size that crop actually covers
+  const frame = exportFrame();
+  uniforms.uvScale.value.set(frame.scale.x, frame.scale.y);
+  uniforms.uvOffset.value.set(frame.offset.x, frame.offset.y);
+  uniforms.resolution.value.set(frame.w, frame.h);
   renderer.setPixelRatio(1);
-  renderer.setSize(video.videoWidth, video.videoHeight, false);
+  renderer.setSize(frame.w, frame.h, false);
   renderer.setAnimationLoop(null);
 
   const exportCanvas = document.createElement('canvas');
-  exportCanvas.width = video.videoWidth;
-  exportCanvas.height = video.videoHeight;
+  exportCanvas.width = frame.w;
+  exportCanvas.height = frame.h;
   const exportCtx = exportCanvas.getContext('2d');
 
   exportStep = 1 / 30;
@@ -653,7 +701,13 @@ function buildUI() {
   cmp.addEventListener('pointercancel', off);
   cmp.addEventListener('pointerleave', off);
 
-  $('resetBtn').addEventListener('click', () => applyLook(state.lookId));
+  $('resetBtn').addEventListener('click', () => {
+    applyLook(state.lookId);
+    curveEditor.reset();
+    applyCurves(curveEditor.curves);
+    state.preset = '';
+    renderSaved();
+  });
   $('exportBtn').addEventListener('click', () => runExport());
   $('expCancel').addEventListener('click', () => {
     if (exporting) cancelExport = true;
@@ -665,6 +719,8 @@ function buildUI() {
     $('fillBtn').classList.toggle('on', state.fill);
     if (video.videoWidth) resize();
   });
+
+  renderSaved();
 
   window.addEventListener('resize', () => { if (video.videoWidth) resize(); });
 
@@ -687,6 +743,72 @@ function buildUI() {
     quality.lowSamples = 0;
     if (video.videoWidth) resize();
   });
+}
+
+function applyCurves(curves) {
+  state.curves = curves;
+  bakeCurves(curveTexture, curves);
+  uniforms.curveOn.value = curvesFlat(curves) ? 0 : 1;
+}
+
+function mountCurves() {
+  curveEditor = mountCurveEditor({
+    canvas: $('curveCanvas'),
+    tabs: $('curveTabs'),
+    resetBtn: $('curveReset'),
+    onChange: (curves) => applyCurves(curves),
+  });
+
+  $('saveBtn').addEventListener('click', () => {
+    const suggested = state.preset || 'My look';
+    const name = window.prompt('Name this look', suggested);
+    if (!name) return;
+    savePreset({
+      name: name.trim().slice(0, 40),
+      lookId: state.lookId,
+      values: { ...state.values },
+      curves: JSON.parse(JSON.stringify(state.curves)),
+    });
+    state.preset = name.trim().slice(0, 40);
+    renderSaved();
+  });
+}
+
+function applyPreset(preset) {
+  applyLook(preset.lookId || state.lookId);
+  if (preset.values) {
+    for (const c of CONTROLS) {
+      if (typeof preset.values[c.key] === 'number') state.values[c.key] = preset.values[c.key];
+    }
+    pushValues();
+    syncSliders();
+  }
+  curveEditor.set(preset.curves || emptyCurves());
+  applyCurves(curveEditor.curves);
+  state.preset = preset.name;
+}
+
+function renderSaved() {
+  const row = $('saved');
+  const list = loadPresets();
+  row.innerHTML = '';
+  row.hidden = list.length === 0;
+  for (const p of list) {
+    const b = document.createElement('button');
+    b.className = 'chip';
+    b.innerHTML = `<span>${p.name}</span><span class="kill" title="Delete">×</span>`;
+    b.addEventListener('click', (e) => {
+      if (e.target.classList.contains('kill')) {
+        deletePreset(p.name);
+        if (state.preset === p.name) state.preset = '';
+        renderSaved();
+        return;
+      }
+      applyPreset(p);
+      renderSaved();
+    });
+    row.appendChild(b);
+  }
 }
 
 function updateValueLabel(c) {

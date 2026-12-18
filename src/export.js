@@ -75,8 +75,10 @@ export async function exportClip({ canvas, renderFrame, video, file, fps: fallba
     throw new Error('This browser has no hardware H.264 encoder.');
   }
 
-  const width = video.videoWidth;
-  const height = video.videoHeight;
+  // the canvas carries the framing that was on screen, which is not always the
+  // clip's own size once a crop is applied
+  const width = canvas.width;
+  const height = canvas.height;
 
   // the clip's own rate, so frame N lands on a real frame N and never on a
   // repeat of the frame before it
