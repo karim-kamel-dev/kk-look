@@ -240,6 +240,7 @@ function loadFile(file) {
 let exporting = false;
 let cancelExport = false;
 let exportFlip = false;
+let exportStep = 1 / 30;
 
 // ---------------------------------------------------------------- orientation
 //
@@ -356,6 +357,49 @@ async function calibrateOrientation() {
   updateBadge();
 }
 
+// During export the frame we draw has to be the frame we asked for. 'seeked'
+// says the seek finished, not that the new frame is the one on screen, so wait
+// for the element to present a frame, check it is the frame we asked for, and
+// ask again if the decoder handed back the previous one.
+function seekExact(t, tolerance) {
+  return new Promise((resolve) => {
+    let done = false;
+    let attempts = 0;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(guard);
+      resolve();
+    };
+    const guard = setTimeout(finish, 4000);
+
+    const ask = (time) => {
+      attempts++;
+      video.addEventListener('seeked', () => {
+        const presented = (now, meta) => {
+          if (done) return;
+          if (!meta || !tolerance || Math.abs(meta.mediaTime - time) <= tolerance) return finish();
+          if (attempts >= 3) return finish();
+          // the wrong frame is on screen: move off its boundary and try again
+          ask(meta.mediaTime < time ? time + tolerance * 0.5 : time - tolerance * 0.5);
+        };
+        if (typeof video.requestVideoFrameCallback === 'function') {
+          video.requestVideoFrameCallback(presented);
+        } else {
+          setTimeout(() => presented(null, null), 32);
+        }
+      }, { once: true });
+      try {
+        video.currentTime = time;
+      } catch (err) {
+        finish();
+      }
+    };
+
+    ask(t);
+  });
+}
+
 function seekTo(t) {
   return new Promise((resolve) => {
     let settled = false;
@@ -380,7 +424,7 @@ async function runExport() {
   overlay.hidden = false;
   $('expTitle').textContent = 'Exporting';
   $('expBar').style.width = '0%';
-  $('expInfo').textContent = 'preparing';
+  $('expInfo').textContent = 'reading the clip';
   $('expLink').hidden = true;
   $('expCancel').textContent = 'Cancel';
 
@@ -403,8 +447,9 @@ async function runExport() {
   exportCanvas.height = video.videoHeight;
   const exportCtx = exportCanvas.getContext('2d');
 
+  exportStep = 1 / 30;
   const renderFrame = async (t, i) => {
-    await seekTo(t);
+    await seekExact(t, exportStep * 0.75);
     uniforms.frame.value = i;
     pipeline.render();
     exportCtx.save();
@@ -423,6 +468,7 @@ async function runExport() {
       video,
       file: state.file,
       fps: 30,
+      onRate: (rate) => { exportStep = 1 / rate; },
       onProgress: (n, total) => {
         $('expBar').style.width = Math.round((n / total) * 100) + '%';
         $('expInfo').textContent = n + ' / ' + total + ' frames';
@@ -451,8 +497,12 @@ async function runExport() {
       link.hidden = false;
       $('expTitle').textContent = 'Exported';
       $('expCancel').textContent = 'Done';
+      const rate = Number.isInteger(result.fps)
+        ? String(result.fps)
+        : result.fps.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
       $('expInfo').textContent =
         result.width + '×' + result.height + ' · ' + result.frames + ' frames · ' +
+        rate + ' fps' + (result.fpsKnown ? '' : ' (rate unreadable, assumed)') + ' · ' +
         (result.blob.size / 1048576).toFixed(1) + ' MB' +
         (result.audio ? '' : ' · no audio track');
     }
