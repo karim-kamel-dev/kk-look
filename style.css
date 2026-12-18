@@ -70,9 +70,11 @@ body { height: 100dvh; overflow: hidden; }
   font-size: 10.5px;
   color: var(--dim);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  /* the render decision has to be readable on a phone, so this line wraps
+     instead of being cut off */
+  white-space: normal;
+  overflow: visible;
+  line-height: 1.35;
 }
 
 /* ---- stage ---- */
