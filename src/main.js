@@ -4,6 +4,8 @@ import { LOOKS, DEFAULT_LOOK, CONTROLS } from './looks.js';
 import { exportClip } from './export.js';
 import { emptyCurves, curvesFlat, makeCurveTexture, bakeCurves, mountCurveEditor } from './curves.js';
 import { loadPresets, savePreset, deletePreset } from './presets.js';
+import { parseCube, bakeLut, makeLutTextures, lutDomain, recordFromParsed, parsedFromRecord } from './lut.js';
+import { putLut, getLut, getActiveLutId, setActiveLutId } from './store.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -29,6 +31,9 @@ const state = {
   preset: '',
   backend: '',
   ready: false,
+  // an imported .cube: its id in storage, the name to show, and how strongly it
+  // is mixed over the grade
+  lut: { id: '', name: '', is3D: false, size: 0, strength: 1, loaded: false },
 };
 
 // The phone's screen is 3 device pixels per CSS pixel. Drawing the picture at
@@ -46,6 +51,7 @@ const quality = {
 let renderer, pipeline, uniforms;
 let curveTexture = null;
 let curveEditor = null;
+let lutTextures = null;
 
 function fail(message) {
   const el = $('error');
@@ -78,7 +84,11 @@ async function boot() {
   curveTexture = makeCurveTexture();
   bakeCurves(curveTexture, state.curves);
 
-  const grade = buildGrade(videoTexture, curveTexture);
+  // one 3D and one 1D lookup texture, allocated once; importing a LUT writes
+  // into them instead of rebuilding the graph
+  lutTextures = makeLutTextures();
+
+  const grade = buildGrade(videoTexture, curveTexture, lutTextures.tex3, lutTextures.tex1);
   uniforms = grade.uniforms;
   uniforms.curveOn.value = curvesFlat(state.curves) ? 0 : 1;
 
@@ -87,7 +97,9 @@ async function boot() {
 
   buildUI();
   mountCurves();
+  mountLut();
   applyLook(state.lookId);
+  restoreLut();
   state.ready = true;
   startLoop();
   handleParams();
@@ -99,6 +111,9 @@ async function boot() {
       pipeline.needsUpdate = true;
     },
     seek(t) { video.currentTime = t; return new Promise((r) => video.addEventListener('seeked', r, { once: true })); },
+    exportNow: () => runExport(),
+    importLutText: (text, name) => importLutText(text, name),
+    lutState: () => ({ ...state.lut }),
   };
 }
 
@@ -478,8 +493,12 @@ async function runExport() {
   const savedScale = uniforms.uvScale.value.clone();
   const savedOffset = uniforms.uvOffset.value.clone();
   const wasPlaying = !video.paused;
+  const wasLooping = video.loop;
+  const prevTime = video.currentTime;
 
   video.pause();
+  // the export drives the clip itself; a looping element would never end
+  video.loop = false;
   // whatever framing is on screen is what gets written: the crop the shader is
   // already sampling, at the pixel size that crop actually covers
   const frame = exportFrame();
@@ -496,8 +515,10 @@ async function runExport() {
   const exportCtx = exportCanvas.getContext('2d');
 
   exportStep = 1 / 30;
-  const renderFrame = async (t, i) => {
-    await seekExact(t, exportStep * 0.75);
+  // draw whatever frame the video element is showing right now, with this
+  // frame's number for the grain. Both capture paths call it; neither seeks
+  // inside it, so a frame arrives exactly once.
+  const renderNow = (i) => {
     uniforms.frame.value = i;
     pipeline.render();
     exportCtx.save();
@@ -512,11 +533,14 @@ async function runExport() {
   try {
     const result = await exportClip({
       canvas: exportCanvas,
-      renderFrame,
       video,
       file: state.file,
+      renderNow,
+      seekExact: (t, tolerance) => seekExact(t, tolerance),
+      strategy: captureStrategy(),
       fps: 30,
       onRate: (rate) => { exportStep = 1 / rate; },
+      onPhase: (text) => { $('expInfo').textContent = text; },
       onProgress: (n, total) => {
         $('expBar').style.width = Math.round((n / total) * 100) + '%';
         $('expInfo').textContent = n + ' / ' + total + ' frames';
@@ -552,20 +576,46 @@ async function runExport() {
         result.width + '×' + result.height + ' · ' + result.frames + ' frames · ' +
         rate + ' fps' + (result.fpsKnown ? '' : ' (rate unreadable, assumed)') + ' · ' +
         (result.blob.size / 1048576).toFixed(1) + ' MB' +
+        ' · ' + result.seconds.toFixed(1) + 's (' + captureNote(result.capture) + ')' +
         (result.audio ? '' : ' · no audio track');
+      window.__lastExportInfo = {
+        width: result.width, height: result.height, fps: result.fps, fpsKnown: result.fpsKnown,
+        frames: result.frames, audio: result.audio, capture: result.capture, seconds: result.seconds,
+        bytes: result.blob.size, name: fname,
+      };
     }
   } catch (err) {
     $('expTitle').textContent = 'Export failed';
     $('expInfo').textContent = err && err.message ? err.message : String(err);
   } finally {
     exporting = false;
+    video.loop = wasLooping;
     renderer.setSize(prevW, prevH, false);
     uniforms.uvScale.value.copy(savedScale);
     uniforms.uvOffset.value.copy(savedOffset);
     resize();
     startLoop();
+    // the export walked the clip from end to end; put the preview back where he
+    // left it instead of leaving the playhead at the end
+    if (isFinite(prevTime)) {
+      try { video.currentTime = prevTime; } catch (err) { /* clip may be gone */ }
+    }
     if (wasPlaying) video.play().catch(() => {});
   }
+}
+
+// ?capture=seek or ?capture=playback forces a path; the default measures which
+// one is faster on this device
+function captureStrategy() {
+  const p = new URLSearchParams(location.search).get('capture');
+  return p === 'seek' || p === 'playback' ? p : 'auto';
+}
+
+function captureNote(capture) {
+  if (!capture) return '';
+  if (capture.mode === 'seek') return 'frame by frame';
+  if (!capture.filled) return 'played through, no gaps';
+  return 'played through, ' + capture.filled + ' frame' + (capture.filled === 1 ? '' : 's') + ' filled';
 }
 
 function calibrateSoon() {
@@ -768,9 +818,158 @@ function mountCurves() {
       lookId: state.lookId,
       values: { ...state.values },
       curves: JSON.parse(JSON.stringify(state.curves)),
+      // a look that used a LUT keeps it: loading the look back without its LUT
+      // would be a different picture under the same name
+      lut: state.lut.loaded ? { id: state.lut.id, name: state.lut.name } : null,
     });
     state.preset = name.trim().slice(0, 40);
     renderSaved();
+  });
+}
+
+// ---------------------------------------------------------------- LUT
+
+function lutMessage(text, isError) {
+  const el = $('lutMsg');
+  if (!text) {
+    el.hidden = true;
+    el.textContent = '';
+    el.classList.remove('bad');
+    return;
+  }
+  el.hidden = false;
+  el.textContent = text;
+  el.classList.toggle('bad', Boolean(isError));
+}
+
+function lutSizeText(parsed) {
+  return parsed.is3D
+    ? `${parsed.size}×${parsed.size}×${parsed.size} 3D`
+    : `${parsed.size} points, 1D`;
+}
+
+function applyLutParsed(parsed, name, record) {
+  bakeLut(parsed, lutTextures);
+  const domain = lutDomain(parsed);
+  uniforms.lutScale.value.set(domain.scale[0], domain.scale[1], domain.scale[2]);
+  uniforms.lutOffset.value.set(domain.offset[0], domain.offset[1], domain.offset[2]);
+  uniforms.lut1D.value = parsed.is3D ? 0 : 1;
+  uniforms.lutStrength.value = state.lut.strength;
+  uniforms.lutOn.value = 1;
+
+  state.lut = {
+    id: record ? record.id : '',
+    name,
+    is3D: parsed.is3D,
+    size: parsed.size,
+    strength: state.lut.strength,
+    loaded: true,
+  };
+
+  $('lutName').textContent = name;
+  $('lutRow').hidden = false;
+  $('lutClear').hidden = false;
+  $('lutSample').hidden = true;
+  $('lutStrength').value = String(state.lut.strength);
+  $('lutVal').textContent = Math.round(state.lut.strength * 100) + '%';
+  lutMessage(lutSizeText(parsed), false);
+}
+
+function clearLut(alsoForget = true) {
+  uniforms.lutOn.value = 0;
+  state.lut = { id: '', name: '', is3D: false, size: 0, strength: state.lut.strength, loaded: false };
+  $('lutName').textContent = 'none';
+  $('lutRow').hidden = true;
+  $('lutClear').hidden = true;
+  $('lutSample').hidden = false;
+  lutMessage('');
+  if (alsoForget) setActiveLutId('');
+}
+
+async function importLutText(text, fallbackName) {
+  let parsed;
+  try {
+    parsed = parseCube(text);
+  } catch (err) {
+    // a bad file says why, in the panel, and leaves whatever was loaded alone
+    lutMessage(err && err.message ? err.message : 'That LUT could not be read.', true);
+    return null;
+  }
+  const name = (parsed.title || fallbackName || 'LUT').slice(0, 40);
+  const record = recordFromParsed(parsed, name);
+  applyLutParsed(parsed, name, record);
+
+  const saved = await putLut(record);
+  setActiveLutId(saved ? record.id : '');
+  if (!saved) lutMessage(lutSizeText(parsed) + ' · this session only, storage refused it', false);
+  return state.lut;
+}
+
+async function importLutFile(file) {
+  if (!file) return;
+  let text;
+  try {
+    text = await file.text();
+  } catch (err) {
+    lutMessage('That file could not be read.', true);
+    return;
+  }
+  await importLutText(text, file.name.replace(/\.cube$/i, ''));
+}
+
+async function loadLutById(id, name) {
+  const record = await getLut(id);
+  if (!record) {
+    clearLut(false);
+    lutMessage(`"${name || 'that LUT'}" is not on this phone any more`, true);
+    return;
+  }
+  try {
+    applyLutParsed(parsedFromRecord(record), record.name, record);
+  } catch (err) {
+    clearLut(false);
+    lutMessage('That saved LUT could not be rebuilt.', true);
+  }
+}
+
+// the LUT he imported last comes back with the page, the way saved looks do
+async function restoreLut() {
+  const id = getActiveLutId();
+  if (!id) return;
+  const record = await getLut(id);
+  if (!record) {
+    setActiveLutId('');
+    return;
+  }
+  try {
+    applyLutParsed(parsedFromRecord(record), record.name, record);
+  } catch (err) {
+    setActiveLutId('');
+  }
+}
+
+function mountLut() {
+  $('lutImport').addEventListener('click', () => $('lutFile').click());
+  $('lutSample').addEventListener('click', async () => {
+    try {
+      const res = await fetch('./sample/warm-print-17.cube', { cache: 'no-cache' });
+      if (!res.ok) throw new Error('missing');
+      await importLutText(await res.text(), 'warm print');
+    } catch (err) {
+      lutMessage('The sample LUT could not be loaded.', true);
+    }
+  });
+  $('lutFile').addEventListener('change', (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (f) importLutFile(f);
+    e.target.value = '';
+  });
+  $('lutClear').addEventListener('click', () => clearLut(true));
+  $('lutStrength').addEventListener('input', (e) => {
+    const v = parseFloat(e.target.value);
+    state.lut.strength = v;
+    uniforms.lutStrength.value = v;
+    $('lutVal').textContent = Math.round(v * 100) + '%';
   });
 }
 
@@ -785,6 +984,8 @@ function applyPreset(preset) {
   }
   curveEditor.set(preset.curves || emptyCurves());
   applyCurves(curveEditor.curves);
+  if (preset.lut && preset.lut.id) loadLutById(preset.lut.id, preset.lut.name);
+  else clearLut(false);
   state.preset = preset.name;
 }
 

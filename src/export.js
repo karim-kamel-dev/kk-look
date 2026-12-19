@@ -4,10 +4,26 @@
 // Video: every frame is rendered by the same shader the preview uses, then
 // handed to the encoder. Audio: the original audio packets are copied through
 // untouched, so the export keeps the clip's sound.
+//
+// Two ways to get the frames out of the clip, and the export picks one by
+// measuring the device rather than assuming:
+//
+//   seek    - jump to each frame in turn and render it. Exact, and on a fast
+//             decoder it is the quickest way through a short clip.
+//   playback- play the clip once at its own speed and take each frame as the
+//             browser presents it. Seeking is what makes a minute of footage
+//             take minutes on a phone, and playback skips that cost entirely.
+//             The catch is that a frame the browser never presents (because it
+//             was busy) is a missing frame, so every gap is filled by seeking
+//             that frame afterwards. Nothing is duplicated to cover a gap: a
+//             duplicate frame is exactly the stutter this export was fixed for.
+//
+// Both paths write the same timestamps: frame N at N/fps with a duration of
+// 1/fps, where fps is read from the clip's own packets.
 
 import {
   Output, Mp4OutputFormat, BufferTarget, CanvasSource, EncodedAudioPacketSource,
-  EncodedPacketSink, Input, BlobSource, ALL_FORMATS, QUALITY_HIGH, canEncodeVideo,
+  EncodedPacketSink, Input, BlobSource, ALL_FORMATS, canEncodeVideo,
 } from 'mediabunny';
 
 // Standard rates are fractions, not decimals: 29.97 is really 30000/1001.
@@ -70,22 +86,99 @@ async function readSourceTiming(file) {
   }
 }
 
-export async function exportClip({ canvas, renderFrame, video, file, fps: fallbackFps = 30, onRate, onProgress, isCancelled }) {
+// The moment in the clip that shows frame i: the middle of the frame's own
+// display interval, so a seek that lands a few milliseconds off still returns
+// that frame and not the one before it.
+export function sampleTime(source, fps, i) {
+  const step = 1 / fps;
+  if (source.starts && source.starts[i] != null) {
+    return source.starts[i] + (source.durations[i] || step) * 0.5;
+  }
+  return (i + 0.5) * step;
+}
+
+// Which frame a presented media time belongs to, from the container's own start
+// times. A quarter of a frame of slack absorbs rounding in mediaTime.
+function makeIndexer(source, fps, total) {
+  const step = 1 / fps;
+  if (!source.starts || !source.starts.length) {
+    return (t) => Math.min(total - 1, Math.max(0, Math.round(t * fps)));
+  }
+  const starts = source.starts;
+  return (t) => {
+    const target = t + step * 0.25;
+    let lo = 0;
+    let hi = starts.length - 1;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (starts[mid] <= target) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return Math.min(best, total - 1);
+  };
+}
+
+function nextPresentedFrame(video, timeoutMs) {
+  return new Promise((resolve) => {
+    if (typeof video.requestVideoFrameCallback !== 'function') {
+      resolve(null);
+      return;
+    }
+    let settled = false;
+    let handle = null;
+    let timer = null;
+    const finish = (meta) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (handle != null && video.cancelVideoFrameCallback) {
+        try { video.cancelVideoFrameCallback(handle); } catch (err) { /* already fired */ }
+      }
+      resolve(meta || null);
+    };
+    handle = video.requestVideoFrameCallback((now, meta) => finish(meta));
+    timer = setTimeout(() => finish(null), timeoutMs);
+  });
+}
+
+export async function exportClip({
+  canvas,
+  video,
+  file,
+  renderNow,
+  seekExact,
+  strategy = 'auto',
+  fps: fallbackFps = 30,
+  onRate,
+  onProgress,
+  onPhase,
+  onPlan,
+  isCancelled,
+}) {
   if (!canEncodeVideo('avc')) {
     throw new Error('This browser has no hardware H.264 encoder.');
   }
+
+  const startedAt = performance.now();
 
   // the canvas carries the framing that was on screen, which is not always the
   // clip's own size once a crop is applied
   const width = canvas.width;
   const height = canvas.height;
 
+  if (onPhase) onPhase('reading the clip');
   // the clip's own rate, so frame N lands on a real frame N and never on a
   // repeat of the frame before it
   const source = await readSourceTiming(file);
   const fps = source.fps || fallbackFps;
-  const duration = source.duration || video.duration;
+  const duration = source.duration || video.duration || 0;
   const total = Math.max(1, source.starts ? source.starts.length : Math.round(duration * fps));
+  const step = 1 / fps;
   if (onRate) onRate(fps);
 
   // A stock quality preset gave about 2.7 Mbit/s at 720p, which turns grain
@@ -144,28 +237,175 @@ export async function exportClip({ canvas, renderFrame, video, file, fps: fallba
     })();
   }
 
-  // sample the middle of each frame's display interval: a seek that lands a
-  // few milliseconds early or late still returns the right frame instead of
-  // the one before it
-  const step = 1 / fps;
-  const last = Math.max(0, duration - 0.002);
-  for (let i = 0; i < total; i++) {
-    if (isCancelled && isCancelled()) {
-      await output.cancel();
-      return null;
+  // Encoder backpressure: CanvasSource.add() snapshots the canvas the moment it
+  // is called, so a frame is safe as soon as it is added; the promise it
+  // returns only says the encoder wants to catch up. Holding a few in flight
+  // keeps a frame callback from waiting on the encoder.
+  const pending = [];
+  const encodeAt = (i) => {
+    renderNow(i);
+    const p = videoSource.add(i * step, step);
+    pending.push(p);
+    if (pending.length > 8) return pending.shift();
+    return null;
+  };
+  const drain = async () => {
+    while (pending.length) {
+      const p = pending.shift();
+      try { await p; } catch (err) { /* surfaced by finalize */ }
     }
-    // the middle of the frame's own display interval, taken from the container:
-    // a seek that lands a few milliseconds off still returns that frame and not
-    // the one before it
-    const sample = source.starts
-      ? Math.min(last, source.starts[i] + (source.durations[i] || step) * 0.5)
-      : Math.min(last, (i + 0.5) * step);
-    await renderFrame(sample, i);
-    // the timestamp is the frame's own position, not whatever the seek returned
-    await videoSource.add(i * step, step);
-    if (onProgress) onProgress(i + 1, total);
+  };
+
+  // -------------------------------------------------------------- capture paths
+
+  async function captureSeeked(progressOffset = 0) {
+    let done = 0;
+    for (let i = 0; i < total; i++) {
+      if (isCancelled && isCancelled()) return null;
+      await seekExact(sampleTime(source, fps, i), step * 0.75);
+      const back = encodeAt(i);
+      if (back) await back;
+      done++;
+      if (onProgress) onProgress(i + 1, total);
+    }
+    return { mode: 'seek', presented: 0, filled: done, gaps: 0 };
   }
 
+  async function capturePlayback() {
+    const stats = { mode: 'playback', presented: 0, filled: 0, gaps: 0 };
+    const indexAt = makeIndexer(source, fps, total);
+    let ended = false;
+    const onEnded = () => { ended = true; };
+    video.addEventListener('ended', onEnded);
+
+    if (onPhase) onPhase('starting playback');
+    await seekExact(sampleTime(source, fps, 0), step * 0.75);
+    try {
+      await video.play();
+    } catch (err) {
+      video.removeEventListener('ended', onEnded);
+      return null;
+    }
+
+    let next = 0;
+    let silent = 0;
+    const started = performance.now();
+    const limitMs = duration * 1000 * 1.5 + 30000;
+
+    while (next < total) {
+      if (isCancelled && isCancelled()) {
+        video.pause();
+        video.removeEventListener('ended', onEnded);
+        return null;
+      }
+      if (performance.now() - started > limitMs) break;
+
+      const meta = await nextPresentedFrame(video, 400);
+      if (!meta) {
+        // the browser has stopped presenting frames (a background tab, a locked
+        // screen, a stalled decoder). Before anything has been written, hand
+        // back to the seek path; part-way through, finish the rest by seeking.
+        if (++silent > 20) {
+          video.pause();
+          video.removeEventListener('ended', onEnded);
+          if (next === 0) return null;
+          break;
+        }
+        if (ended) break;
+        continue;
+      }
+      silent = 0;
+
+      const i = indexAt(meta.mediaTime);
+      if (i < next) continue; // a frame we already wrote, or a re-presented one
+
+      if (i > next) {
+        // the browser skipped frames it never presented: fill them properly, by
+        // seeking each one, instead of repeating the frame before it
+        stats.gaps++;
+        video.pause();
+        for (let k = next; k < i && k < total; k++) {
+          if (isCancelled && isCancelled()) {
+            video.removeEventListener('ended', onEnded);
+            return null;
+          }
+          await seekExact(sampleTime(source, fps, k), step * 0.75);
+          const back = encodeAt(k);
+          if (back) await back;
+          stats.filled++;
+          if (onProgress) onProgress(k + 1, total);
+        }
+        next = Math.min(i, total);
+        await seekExact(sampleTime(source, fps, next), step * 0.75);
+        try {
+          await video.play();
+        } catch (err) {
+          break;
+        }
+        continue;
+      }
+
+      const back = encodeAt(i);
+      if (back) await back;
+      stats.presented++;
+      next = i + 1;
+      if (onProgress) onProgress(next, total);
+    }
+
+    video.pause();
+    video.removeEventListener('ended', onEnded);
+
+    // anything the playback never reached (the end of the clip, or a break)
+    for (let k = next; k < total; k++) {
+      if (isCancelled && isCancelled()) return null;
+      await seekExact(sampleTime(source, fps, k), step * 0.75);
+      const back = encodeAt(k);
+      if (back) await back;
+      stats.filled++;
+      if (onProgress) onProgress(k + 1, total);
+    }
+    return stats;
+  }
+
+  // Which path is faster on this device is a measurement, not a guess: time a
+  // few seeks and compare the total against the clip's own running time.
+  let mode = strategy;
+  if (mode === 'auto') {
+    const probes = [0.12, 0.5, 0.86]
+      .map((f) => Math.floor(total * f))
+      .filter((i) => i > 0 && i < total);
+    let seekMs = 0;
+    if (probes.length) {
+      if (onPhase) onPhase('measuring');
+      for (const i of probes) {
+        const t0 = performance.now();
+        await seekExact(sampleTime(source, fps, i), step * 0.75);
+        seekMs += performance.now() - t0;
+      }
+      seekMs /= probes.length;
+    }
+    const seekEstimate = seekMs * total;
+    const playEstimate = duration * 1000 + 1200;
+    mode = probes.length && seekEstimate < playEstimate ? 'seek' : 'playback';
+    if (onPlan) onPlan({ mode, seekMs, seekEstimate, playEstimate });
+  }
+
+  let capture = null;
+  if (mode === 'playback') {
+    capture = await capturePlayback();
+    // playback refused or stalled before writing anything: the seek path still
+    // finishes the job, it just takes longer
+    if (!capture) mode = 'seek';
+  }
+  if (mode === 'seek') {
+    capture = await captureSeeked();
+  }
+  if (!capture) {
+    await output.cancel();
+    return null;
+  }
+
+  await drain();
   await audioDone;
   await output.finalize();
 
@@ -177,5 +417,7 @@ export async function exportClip({ canvas, renderFrame, video, file, fps: fallba
     fpsKnown: Boolean(source.fps),
     frames: total,
     audio: audioCodec,
+    capture,
+    seconds: (performance.now() - startedAt) / 1000,
   };
 }

@@ -19,7 +19,7 @@
 
 import * as THREE from 'three/webgpu';
 import {
-  Fn, vec2, vec3, vec4, float, uniform, texture, uv,
+  Fn, vec2, vec3, vec4, float, uniform, texture, texture3D, uv,
   mix, clamp, max, min, pow, step, dot, smoothstep, fract, length,
   convertToTexture,
 } from 'three/tsl';
@@ -59,7 +59,7 @@ const hash21 = Fn(([p]) => {
   return fract(q.x.add(q.y).mul(q.z));
 });
 
-export function buildGrade(videoTexture, curveTexture) {
+export function buildGrade(videoTexture, curveTexture, lut3DTexture, lut1DTexture) {
   const u = {
     // light
     exposure: uniform(0),
@@ -94,6 +94,13 @@ export function buildGrade(videoTexture, curveTexture) {
     compare: uniform(0),
     // grading curves, sampled from a baked lookup texture
     curveOn: uniform(0),
+    // imported LUT: one 3D texture and one 1D strip are always bound, and the
+    // uniforms pick which one is read, so importing a look never recompiles
+    lutOn: uniform(0),
+    lutStrength: uniform(1),
+    lut1D: uniform(0),
+    lutScale: uniform(new THREE.Vector3(1, 1, 1)),
+    lutOffset: uniform(new THREE.Vector3(0, 0, 0)),
   };
 
   // three decodes the sRGB video texture to linear light for us
@@ -162,6 +169,29 @@ export function buildGrade(videoTexture, curveTexture) {
     curveAt(perChannel.z, 'w'),
   );
   g = mix(g, curved, u.curveOn);
+
+  // Imported LUT, after the curves and before the film layers.
+  //
+  // A .cube is a complete transform written for a normalised picture, not a
+  // nudge: it carries its own contrast and colour. So it goes last in the
+  // colour chain, where it sees the image the stock and the curves produced and
+  // its result is not re-shaped by anything after it. Before the curves would
+  // mean grading the LUT's output rather than the picture, which breaks the
+  // look its author made. Halation, grain, vignette and fade stay on top of it,
+  // like film over a print.
+  //
+  // The domain maps a display value into the range the file declares: most are
+  // 0..1, but a file written for a wider range says so, and sampling it as if
+  // it were 0..1 would crush the picture.
+  const lutCoord = clamp(g.mul(u.lutScale).add(u.lutOffset), 0, 1);
+  const lut3 = texture3D(lut3DTexture, lutCoord).rgb;
+  const lut1 = vec3(
+    texture(lut1DTexture, vec2(lutCoord.x, 0.5)).x,
+    texture(lut1DTexture, vec2(lutCoord.y, 0.5)).y,
+    texture(lut1DTexture, vec2(lutCoord.z, 0.5)).z,
+  );
+  const lutColor = mix(lut3, lut1, u.lut1D);
+  g = mix(g, clamp(lutColor, 0, 1), u.lutOn.mul(u.lutStrength));
 
   // halation and bloom, added in display space
   g = g.add(haloMasked.mul(u.halationTint).mul(u.halation).mul(0.7));

@@ -482,3 +482,62 @@ body { height: 100dvh; overflow: hidden; }
   color: var(--dim);
   font-variant-numeric: tabular-nums;
 }
+
+/* ---------------------------------------------------------------- LUT */
+
+#lut {
+  margin-top: 14px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.luthead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.luthead .label {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+.lutname {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lutrow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+.lutrow .ltag {
+  font-size: 11px;
+  color: var(--dim);
+  min-width: 58px;
+}
+.lutrow input[type="range"] {
+  flex: 1 1 auto;
+  accent-color: var(--accent);
+}
+.lutrow .val {
+  font-size: 11px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  min-width: 36px;
+  text-align: right;
+}
+.lutmsg {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--dim);
+  line-height: 1.35;
+}
+.lutmsg.bad {
+  color: #e2695f;
+}
