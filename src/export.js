@@ -412,7 +412,12 @@ export async function exportClip({
     const seekEstimate = (seekMs + renderMs) * total;
     const keepsUp = probes.length > 0 && renderMs * 2 < frameMs;
     const playEstimate = keepsUp ? duration * 1000 + 1200 : Infinity;
-    mode = seekEstimate < playEstimate ? 'seek' : 'playback';
+    // Playback is the default whenever a frame fits inside a frame: its cost is
+    // the clip's own running time plus whatever it has to fill, and filling
+    // stops paying for itself if the browser keeps dropping frames. Seeking is
+    // only chosen when playback cannot keep up at all, or when the probes say
+    // seeking is clearly cheaper than playing the clip once.
+    mode = keepsUp && seekEstimate > playEstimate * 0.75 ? 'playback' : 'seek';
     if (onPlan) onPlan({ mode, seekMs, renderMs, seekEstimate, playEstimate, keepsUp });
   }
 
