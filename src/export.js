@@ -336,12 +336,26 @@ export async function exportClip({
           if (onProgress) onProgress(k + 1, total);
         }
         next = Math.min(i, total);
-        await seekExact(sampleTime(source, fps, next), step * 0.75);
+        // frame i was presented while we were paused, so playback will not hand
+        // it to us again: take it from the frame we are sitting on, then carry
+        // on from the one after it
+        if (next < total) {
+          await seekExact(sampleTime(source, fps, next), step * 0.75);
+          const back = encodeAt(next);
+          if (back) await back;
+          stats.filled++;
+          next++;
+          if (onProgress) onProgress(next, total);
+        }
         try {
           await video.play();
         } catch (err) {
           break;
         }
+        // if playback keeps dropping far more frames than it presents, it is
+        // not keeping up on this device: finish the rest by seeking, which is
+        // never worse than the frame-by-frame path
+        if (stats.filled > 20 && stats.presented * 2 < stats.filled) break;
         continue;
       }
 
@@ -396,7 +410,7 @@ export async function exportClip({
 
     const frameMs = 1000 / fps;
     const seekEstimate = (seekMs + renderMs) * total;
-    const keepsUp = probes.length > 0 && renderMs * 1.15 < frameMs;
+    const keepsUp = probes.length > 0 && renderMs * 2 < frameMs;
     const playEstimate = keepsUp ? duration * 1000 + 1200 : Infinity;
     mode = seekEstimate < playEstimate ? 'seek' : 'playback';
     if (onPlan) onPlan({ mode, seekMs, renderMs, seekEstimate, playEstimate, keepsUp });
