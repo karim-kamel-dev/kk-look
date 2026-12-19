@@ -498,8 +498,7 @@ async function runExport() {
 
   video.pause();
   // the export drives the clip itself; a looping element would never end
-  video.loop = false;
-  // whatever framing is on screen is what gets written: the crop the shader is
+  video.loop = false;  // whatever framing is on screen is what gets written: the crop the shader is
   // already sampling, at the pixel size that crop actually covers
   const frame = exportFrame();
   uniforms.uvScale.value.set(frame.scale.x, frame.scale.y);
@@ -513,6 +512,16 @@ async function runExport() {
   exportCanvas.width = frame.w;
   exportCanvas.height = frame.h;
   const exportCtx = exportCanvas.getContext('2d');
+
+  // A video element the browser considers off screen stops presenting frames,
+  // and a frame that is never presented cannot be captured - the preview still
+  // looks right because it reads the element's current frame, but playback
+  // capture would see almost nothing. Give it a real size behind the picture
+  // (the canvas is opaque and covers it) for the duration of the export.
+  const prevVideoStyle = video.style.cssText;
+  video.style.cssText =
+    'position:fixed;left:0;top:0;width:' + Math.min(frame.w, 640) + 'px;height:auto;' +
+    'opacity:1;pointer-events:none;z-index:-1;';
 
   exportStep = 1 / 30;
   // draw whatever frame the video element is showing right now, with this
@@ -591,6 +600,7 @@ async function runExport() {
   } finally {
     exporting = false;
     video.loop = wasLooping;
+    video.style.cssText = prevVideoStyle;
     renderer.setSize(prevW, prevH, false);
     uniforms.uvScale.value.copy(savedScale);
     uniforms.uvOffset.value.copy(savedOffset);
