@@ -367,27 +367,39 @@ export async function exportClip({
     return stats;
   }
 
-  // Which path is faster on this device is a measurement, not a guess: time a
-  // few seeks and compare the total against the clip's own running time.
+  // Which path is faster on this device is a measurement, not a guess. Two
+  // numbers decide it: what one seek costs, and what one frame costs to render
+  // and hand to the encoder. Playback can only beat seeking if a frame's work
+  // fits inside a frame - otherwise the browser presents far fewer frames than
+  // the clip has and every missing one has to be seeked anyway.
   let mode = strategy;
   if (mode === 'auto') {
+    if (onPhase) onPhase('measuring');
+
+    let renderMs = 0;
+    for (let k = 0; k < 3; k++) {
+      const t0 = performance.now();
+      renderNow(k);
+      renderMs = performance.now() - t0; // the last one is the warmed-up cost
+    }
+
     const probes = [0.12, 0.5, 0.86]
       .map((f) => Math.floor(total * f))
       .filter((i) => i > 0 && i < total);
     let seekMs = 0;
-    if (probes.length) {
-      if (onPhase) onPhase('measuring');
-      for (const i of probes) {
-        const t0 = performance.now();
-        await seekExact(sampleTime(source, fps, i), step * 0.75);
-        seekMs += performance.now() - t0;
-      }
-      seekMs /= probes.length;
+    for (const i of probes) {
+      const t0 = performance.now();
+      await seekExact(sampleTime(source, fps, i), step * 0.75);
+      seekMs += performance.now() - t0;
     }
-    const seekEstimate = seekMs * total;
-    const playEstimate = duration * 1000 + 1200;
-    mode = probes.length && seekEstimate < playEstimate ? 'seek' : 'playback';
-    if (onPlan) onPlan({ mode, seekMs, seekEstimate, playEstimate });
+    if (probes.length) seekMs /= probes.length;
+
+    const frameMs = 1000 / fps;
+    const seekEstimate = (seekMs + renderMs) * total;
+    const keepsUp = probes.length > 0 && renderMs * 1.15 < frameMs;
+    const playEstimate = keepsUp ? duration * 1000 + 1200 : Infinity;
+    mode = seekEstimate < playEstimate ? 'seek' : 'playback';
+    if (onPlan) onPlan({ mode, seekMs, renderMs, seekEstimate, playEstimate, keepsUp });
   }
 
   let capture = null;

@@ -541,6 +541,7 @@ async function runExport() {
       fps: 30,
       onRate: (rate) => { exportStep = 1 / rate; },
       onPhase: (text) => { $('expInfo').textContent = text; },
+      onPlan: (plan) => { window.__lastPlan = plan; },
       onProgress: (n, total) => {
         $('expBar').style.width = Math.round((n / total) * 100) + '%';
         $('expInfo').textContent = n + ' / ' + total + ' frames';
